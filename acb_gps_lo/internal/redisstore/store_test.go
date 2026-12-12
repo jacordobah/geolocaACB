@@ -3,9 +3,11 @@ package redisstore
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -93,6 +95,66 @@ func TestHistorySkipsExpiredReferencesAndGaps(t *testing.T) {
 	page, err = s.History(ctx, id, 3, 1)
 	if err != nil || len(page.Positions) != 0 || page.HasMore {
 		t.Fatalf("stale cleanup: %+v %v", page, err)
+	}
+}
+
+func TestReadQueriesUseReplicaAndWritesUsePrimary(t *testing.T) {
+	primaryStore, primary := testStore(t)
+	ctx := context.Background()
+	replicaOptions := *primary.Options()
+	replicaOptions.DB = 13
+	replica := redis.NewClient(&replicaOptions)
+	if err := replica.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replica.Close() })
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	id := fmt.Sprintf("test-replica-read-%d", now.UnixNano())
+	session := tracking.Session{ID: id, GuideID: "synthetic-guide", TripID: "synthetic-trip", RouteID: "synthetic-route", State: tracking.Active, StartedAt: now, MaxObservationAge: time.Minute, FutureSkew: time.Second}
+	if err := primaryStore.Provision(ctx, session, sha256.Sum256([]byte("test-only-replica-read-digest"))); err != nil {
+		t.Fatal(err)
+	}
+	position := tracking.Position{SessionID: id, Sequence: 1, CapturedAt: now, ReceivedAt: now, Latitude: 4.6, Longitude: -74.1}
+	if _, err := primaryStore.Accept(ctx, position); err != nil {
+		t.Fatal(err)
+	}
+	position.Latitude = 4.5
+	payload, err := json.Marshal(position)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.Set(ctx, positionKey(id, 1), strings.Repeat("a", 64)+"|"+string(payload), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.ZAdd(ctx, historyKey(id), redis.Z{Score: 1, Member: "1"}).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	readStore, err := NewWithReadReplica(primary, replica, 24*time.Hour, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest, err := readStore.Latest(ctx, id)
+	if err != nil || latest.Latitude != 4.6 {
+		t.Fatalf("latest position must use the primary: %+v %v", latest, err)
+	}
+	page, err := readStore.History(ctx, id, 0, 10)
+	if err != nil || len(page.Positions) != 1 || page.Positions[0].Latitude != 4.5 {
+		t.Fatalf("history did not use replica: %+v %v", page, err)
+	}
+
+	writeID := id + "-write"
+	writeSession := session
+	writeSession.ID = writeID
+	if err := readStore.CreateSession(ctx, writeSession); err != nil {
+		t.Fatal(err)
+	}
+	if exists := primary.Exists(ctx, sessionKey(writeID)).Val(); exists != 1 {
+		t.Fatal("write did not reach primary")
+	}
+	if exists := replica.Exists(ctx, sessionKey(writeID)).Val(); exists != 0 {
+		t.Fatal("write reached read replica")
 	}
 }
 

@@ -1,6 +1,3 @@
-include:
-  - path: ./acb_gps_lo/compose.yaml
-
 services:
   acb_mongo_db:
     image: mongo:8.0
@@ -25,6 +22,8 @@ services:
     environment:
       MONGO_URI: mongodb://acb_mongo_db:27017/?tls=true&tlsCAFile=/run/acb-tls/ca.crt
       MONGO_DATABASE: geolocaacb
+      MONGO_HISTORY_READ_PREFERENCE: ${MONGO_HISTORY_READ_PREFERENCE:-primary}
+      MONGO_SERVER_SELECTION_TIMEOUT_MS: ${MONGO_SERVER_SELECTION_TIMEOUT_MS:-5000}
       # Local test values; agree the real radius/accuracy with operations.
       ACB_FIRST_PE_RADIUS_M: ${ACB_FIRST_PE_RADIUS_M:-50}
       ACB_FIRST_PE_MAX_ACCURACY_M: ${ACB_FIRST_PE_MAX_ACCURACY_M:-50}
@@ -76,19 +75,64 @@ services:
           - geoloca-api
 
   acb_gps_lo:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_lo
+    build:
+      context: ./acb_gps_lo
+    volumes:
+      - ./acb_gps_lo/config/tracking-policies.yaml:/etc/acb-gps/tracking-policies.yaml:ro
     environment:
       GPS_GATEWAY_BASE_URL: https://api-gateway:5062
       GPS_GATEWAY_ROUTES_PATH: ${GPS_GATEWAY_ROUTES_PATH:-/api/v1/routes/{route_id}}
     networks:
+      gps-net:
+        aliases: [gps-backends]
+      acb-net: {}
+
+  acb_gps_lo_replicas:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_lo_replicas
+    build:
+      context: ./acb_gps_lo
+    volumes:
+      - ./acb_gps_lo/config/tracking-policies.yaml:/etc/acb-gps/tracking-policies.yaml:ro
+    environment:
+      GPS_GATEWAY_BASE_URL: https://api-gateway:5062
+      GPS_GATEWAY_ROUTES_PATH: ${GPS_GATEWAY_ROUTES_PATH:-/api/v1/routes/{route_id}}
+    networks:
+      gps-net:
+        aliases: [gps-backends]
+      acb-net: {}
+
+  acb_gps_lb:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_lb
+    configs:
+      - source: gps_lb_config
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    networks:
       gps-net: {}
       acb-net:
-        aliases:
-          - geoloca-gps
+        aliases: [geoloca-gps]
+
+  acb_gps_redis:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_redis
 
 volumes:
   mongo_data:
+  gps-redis-data:
+
+configs:
+  gps_lb_config:
+    file: ./acb_gps_lo/loadbalancer/gps.cfg
 
 networks:
+  gps-net: {}
   acb-net:
     external: true
     name: acb-net

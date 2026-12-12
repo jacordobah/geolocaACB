@@ -4,6 +4,7 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI
 from pymongo import MongoClient
+from pymongo.read_preferences import ReadPreference
 
 from .infrastructure.api.routes.imports import router
 from .infrastructure.api.routes.maps import router as maps_router
@@ -26,6 +27,28 @@ from .infrastructure.security.tracking_credentials import credential_fingerprint
 from .domain.tracking_errors import TrackingStoreUnavailable
 
 
+def _mongo_history_read_preference() -> ReadPreference:
+    preferences = {
+        "primary": ReadPreference.PRIMARY,
+        "primaryPreferred": ReadPreference.PRIMARY_PREFERRED,
+        "secondary": ReadPreference.SECONDARY,
+        "secondaryPreferred": ReadPreference.SECONDARY_PREFERRED,
+        "nearest": ReadPreference.NEAREST,
+    }
+    value = os.getenv("MONGO_HISTORY_READ_PREFERENCE", "primary")
+    try:
+        return preferences[value]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported MONGO_HISTORY_READ_PREFERENCE: {value}") from exc
+
+
+def _mongo_server_selection_timeout_ms() -> int:
+    value = int(os.getenv("MONGO_SERVER_SELECTION_TIMEOUT_MS", "5000"))
+    if value < 1:
+        raise ValueError("MONGO_SERVER_SELECTION_TIMEOUT_MS must be positive")
+    return value
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.geofence_policy = load_geofence_policy()
@@ -41,19 +64,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.tracking_issuance_key = None
     client = MongoClient(
         os.getenv("MONGO_URI", "mongodb://localhost:27017"),
-        serverSelectionTimeoutMS=5000,
+        serverSelectionTimeoutMS=_mongo_server_selection_timeout_ms(),
     )
     try:
         client.admin.command("ping")
-        app.state.map_repository = MongoMapRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
-        )
-        app.state.route_status_repository = MongoRouteStatusRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
-        )
-        app.state.tracking_repository = MongoTrackingRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
-        )
+        database = client[os.getenv("MONGO_DATABASE", "geolocaacb")]
+        app.state.map_repository = MongoMapRepository(database)
+        app.state.route_status_repository = MongoRouteStatusRepository(database)
+        app.state.tracking_repository = MongoTrackingRepository(database)
         app.state.tracking_control_index_ready = False
         if app.state.tracking_service_hash is not None and app.state.tracking_issuance_key is not None:
             try:
@@ -62,7 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             except TrackingStoreUnavailable:
                 pass
         app.state.position_repository = MongoPositionRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
+            database.with_options(read_preference=_mongo_history_read_preference())
         )
         yield
     finally:

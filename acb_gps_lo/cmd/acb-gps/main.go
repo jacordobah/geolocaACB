@@ -26,10 +26,28 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-type redisHealth struct{ client *redis.Client }
+type redisHealth struct {
+	client    *redis.Client
+	sentinels []*redis.SentinelClient
+	master    string
+}
 
 func (r redisHealth) Ping(ctx context.Context) error {
-	return r.client.Ping(ctx).Err()
+	if err := r.client.Ping(ctx).Err(); err != nil {
+		return err
+	}
+	if len(r.sentinels) == 0 {
+		return nil
+	}
+	var lastErr error
+	for _, sentinel := range r.sentinels {
+		if err := sentinel.CkQuorum(ctx, r.master).Err(); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	return fmt.Errorf("Redis Sentinel quorum unavailable: %w", lastErr)
 }
 
 type redisLog struct{ logger *slog.Logger }
@@ -70,6 +88,7 @@ func run(logger *slog.Logger, args []string) error {
 		Addr: cfg.RedisAddr, DialTimeout: cfg.RedisDialTimeout,
 		ReadTimeout: cfg.RedisPingTimeout, WriteTimeout: cfg.RedisPingTimeout,
 	}
+	var tlsConfig *tls.Config
 	if caFile := os.Getenv("GPS_REDIS_TLS_CA_FILE"); caFile != "" {
 		roots := x509.NewCertPool()
 		pem, err := os.ReadFile(caFile)
@@ -79,15 +98,48 @@ func run(logger *slog.Logger, args []string) error {
 		if !roots.AppendCertsFromPEM(pem) {
 			return fmt.Errorf("Redis TLS CA contains no certificates")
 		}
-		host, _, err := net.SplitHostPort(cfg.RedisAddr)
-		if err != nil {
-			return err
-		}
-		redisOptions.TLSConfig = &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12}
+		tlsConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	}
-	client := redis.NewClient(redisOptions)
+	var client, replica *redis.Client
+	var sentinelClients []*redis.SentinelClient
+	if len(cfg.RedisSentinelAddrs) != 0 {
+		if tlsConfig == nil {
+			return fmt.Errorf("GPS_REDIS_TLS_CA_FILE is required when Sentinel is enabled")
+		}
+		failoverOptions := &redis.FailoverOptions{
+			MasterName: cfg.RedisMasterName, SentinelAddrs: cfg.RedisSentinelAddrs,
+			DialTimeout: cfg.RedisDialTimeout, ReadTimeout: cfg.RedisPingTimeout,
+			WriteTimeout: cfg.RedisPingTimeout, TLSConfig: tlsConfig,
+		}
+		client = redis.NewFailoverClient(failoverOptions)
+		replicaOptions := *failoverOptions
+		replicaOptions.ReplicaOnly = true
+		replica = redis.NewFailoverClient(&replicaOptions)
+		for _, addr := range cfg.RedisSentinelAddrs {
+			sentinelClients = append(sentinelClients, redis.NewSentinelClient(&redis.Options{
+				Addr: addr, DialTimeout: cfg.RedisDialTimeout, ReadTimeout: cfg.RedisPingTimeout,
+				WriteTimeout: cfg.RedisPingTimeout, TLSConfig: tlsConfig,
+			}))
+		}
+	} else {
+		if tlsConfig != nil {
+			host, _, err := net.SplitHostPort(cfg.RedisAddr)
+			if err != nil {
+				return err
+			}
+			tlsConfig.ServerName = host
+			redisOptions.TLSConfig = tlsConfig
+		}
+		client = redis.NewClient(redisOptions)
+	}
 	defer client.Close()
-	store, err := redisstore.New(client, cfg.GPSRetention, cfg.GPSSafetyMargin)
+	if replica != nil {
+		defer replica.Close()
+	}
+	for _, sentinel := range sentinelClients {
+		defer sentinel.Close()
+	}
+	store, err := redisstore.NewWithReadReplica(client, replica, cfg.GPSRetention, cfg.GPSSafetyMargin)
 	if err != nil {
 		return err
 	}
@@ -177,7 +229,7 @@ func run(logger *slog.Logger, args []string) error {
 		logger.Info("Operations event delivery disabled; events remain in Redis")
 	}
 	logger.Info("HTTP server started", "port", cfg.HTTPPort)
-	err = server.Serve(ctx, listener, server.HandlerWithReads(redisHealth{client}, cfg.RedisPingTimeout, logger, observations, controlHandler, readsHandler), cfg.ShutdownTimeout)
+	err = server.Serve(ctx, listener, server.HandlerWithReads(redisHealth{client: client, sentinels: sentinelClients, master: cfg.RedisMasterName}, cfg.RedisPingTimeout, logger, observations, controlHandler, readsHandler), cfg.ShutdownTimeout)
 	stopWorkers()
 	deadline := time.NewTimer(cfg.ShutdownTimeout)
 	defer deadline.Stop()

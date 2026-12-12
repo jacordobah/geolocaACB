@@ -17,15 +17,38 @@ import (
 
 type Store struct {
 	client    *redis.Client
+	replica   *redis.Client
 	retention time.Duration
 	margin    time.Duration
 }
 
 func New(client *redis.Client, retention, safetyMargin time.Duration) (*Store, error) {
+	return NewWithReadReplica(client, nil, retention, safetyMargin)
+}
+
+// NewWithReadReplica uses the replica only for the explicitly read-only
+// latest-position and history queries. State transitions and scripts always
+// use the primary client.
+func NewWithReadReplica(client, replica *redis.Client, retention, safetyMargin time.Duration) (*Store, error) {
 	if client == nil || retention < tracking.MinRetention || safetyMargin < 0 || retention > 365*24*time.Hour || safetyMargin > 24*time.Hour {
 		return nil, fmt.Errorf("%w: Redis store configuration", tracking.ErrInvalid)
 	}
-	return &Store{client: client, retention: retention, margin: safetyMargin}, nil
+	return &Store{client: client, replica: replica, retention: retention, margin: safetyMargin}, nil
+}
+
+func (s *Store) readClient() *redis.Client {
+	if s.replica != nil {
+		return s.replica
+	}
+	return s.client
+}
+
+func readWithFallback[T any](s *Store, read func(*redis.Client) (T, error)) (T, error) {
+	value, err := read(s.readClient())
+	if err != nil && s.replica != nil {
+		return read(s.client)
+	}
+	return value, err
 }
 
 func keyID(id string) string      { return base64.RawURLEncoding.EncodeToString([]byte(id)) }
@@ -626,7 +649,11 @@ func decodePosition(raw string) (tracking.Position, error) {
 }
 
 func (s *Store) position(ctx context.Context, id string, seq int64) (tracking.Position, error) {
-	raw, err := s.client.Get(ctx, positionKey(id, seq)).Result()
+	return s.positionWithClient(ctx, s.client, id, seq)
+}
+
+func (s *Store) positionWithClient(ctx context.Context, client *redis.Client, id string, seq int64) (tracking.Position, error) {
+	raw, err := client.Get(ctx, positionKey(id, seq)).Result()
 	if errors.Is(err, redis.Nil) {
 		return tracking.Position{}, tracking.ErrNotFound
 	}
@@ -658,7 +685,7 @@ func (s *Store) Latest(ctx context.Context, id string) (tracking.Position, error
 		if err != nil {
 			return tracking.Position{}, storeErr(err)
 		}
-		p, err := s.ReadPosition(ctx, id, seq)
+		p, err := s.position(ctx, id, seq)
 		if errors.Is(err, tracking.ErrNotFound) {
 			_ = s.client.ZRem(ctx, historyKey(id), raw).Err()
 			continue
@@ -697,7 +724,9 @@ func (s *Store) History(ctx context.Context, id string, after int64, limit int64
 			if batch > 100 {
 				batch = 100
 			}
-			seqs, err := s.client.ZRangeByScore(ctx, historyKey(id), &redis.ZRangeBy{Min: "(" + strconv.FormatInt(cursor, 10), Max: "+inf", Count: batch}).Result()
+			seqs, err := readWithFallback(s, func(client *redis.Client) ([]string, error) {
+				return client.ZRangeByScore(ctx, historyKey(id), &redis.ZRangeBy{Min: "(" + strconv.FormatInt(cursor, 10), Max: "+inf", Count: batch}).Result()
+			})
 			if err != nil {
 				return Page{}, storeErr(err)
 			}
@@ -711,10 +740,14 @@ func (s *Store) History(ctx context.Context, id string, after int64, limit int64
 				}
 				cursor = seq
 				remaining--
-				position, err := s.ReadPosition(ctx, id, seq)
+				position, err := readWithFallback(s, func(client *redis.Client) (tracking.Position, error) {
+					return s.positionWithClient(ctx, client, id, seq)
+				})
 				if errors.Is(err, tracking.ErrNotFound) {
-					if err = s.client.ZRem(ctx, historyKey(id), raw).Err(); err != nil {
-						return Page{}, storeErr(err)
+					if s.replica == nil {
+						if cleanupErr := s.client.ZRem(ctx, historyKey(id), raw).Err(); cleanupErr != nil {
+							return Page{}, storeErr(cleanupErr)
+						}
 					}
 					continue
 				}
@@ -739,7 +772,9 @@ func (s *Store) History(ctx context.Context, id string, after int64, limit int64
 			}
 		}
 		if remaining == 0 {
-			next, err := s.client.ZRangeByScore(ctx, historyKey(id), &redis.ZRangeBy{Min: "(" + strconv.FormatInt(cursor, 10), Max: "+inf", Count: 1}).Result()
+			next, err := readWithFallback(s, func(client *redis.Client) ([]string, error) {
+				return client.ZRangeByScore(ctx, historyKey(id), &redis.ZRangeBy{Min: "(" + strconv.FormatInt(cursor, 10), Max: "+inf", Count: 1}).Result()
+			})
 			if err != nil {
 				return Page{}, storeErr(err)
 			}

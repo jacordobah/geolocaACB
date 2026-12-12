@@ -1,0 +1,270 @@
+version: "3.9"
+
+services:
+  mongo-0:
+    image: mongo:8.0
+    hostname: mongo-0
+    command:
+      - mongod
+      - --bind_ip_all
+      - --replSet
+      - geoloca-rs
+      - --tlsMode
+      - requireTLS
+      - --tlsCertificateKeyFile
+      - /run/acb-tls/mongo.pem
+      - --tlsCAFile
+      - /run/acb-tls/ca.crt
+      - --tlsAllowConnectionsWithoutCertificates
+    secrets:
+      - source: mongo-pem
+        target: /run/acb-tls/mongo.pem
+    configs:
+      - source: acb-ca
+        target: /run/acb-tls/ca.crt
+    volumes:
+      - mongo-0-data:/data/db
+    networks:
+      mongo-net:
+        aliases: [mongo-0]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--tls",
+          "--tlsCAFile",
+          "/run/acb-tls/ca.crt",
+          "--host",
+          "mongo-0",
+          "--eval",
+          "db.adminCommand({ping: 1}).ok",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      replicas: 1
+      endpoint_mode: dnsrr
+      placement:
+        constraints:
+          - node.labels.acb.mongo.member == 0
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+
+  mongo-1:
+    image: mongo:8.0
+    hostname: mongo-1
+    command:
+      - mongod
+      - --bind_ip_all
+      - --replSet
+      - geoloca-rs
+      - --tlsMode
+      - requireTLS
+      - --tlsCertificateKeyFile
+      - /run/acb-tls/mongo.pem
+      - --tlsCAFile
+      - /run/acb-tls/ca.crt
+      - --tlsAllowConnectionsWithoutCertificates
+    secrets:
+      - source: mongo-pem
+        target: /run/acb-tls/mongo.pem
+    configs:
+      - source: acb-ca
+        target: /run/acb-tls/ca.crt
+    volumes:
+      - mongo-1-data:/data/db
+    networks:
+      mongo-net:
+        aliases: [mongo-1]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--tls",
+          "--tlsCAFile",
+          "/run/acb-tls/ca.crt",
+          "--host",
+          "mongo-1",
+          "--eval",
+          "db.adminCommand({ping: 1}).ok",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      replicas: 1
+      endpoint_mode: dnsrr
+      placement:
+        constraints:
+          - node.labels.acb.mongo.member == 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+
+  mongo-2:
+    image: mongo:8.0
+    hostname: mongo-2
+    command:
+      - mongod
+      - --bind_ip_all
+      - --replSet
+      - geoloca-rs
+      - --tlsMode
+      - requireTLS
+      - --tlsCertificateKeyFile
+      - /run/acb-tls/mongo.pem
+      - --tlsCAFile
+      - /run/acb-tls/ca.crt
+      - --tlsAllowConnectionsWithoutCertificates
+    secrets:
+      - source: mongo-pem
+        target: /run/acb-tls/mongo.pem
+    configs:
+      - source: acb-ca
+        target: /run/acb-tls/ca.crt
+    volumes:
+      - mongo-2-data:/data/db
+    networks:
+      mongo-net:
+        aliases: [mongo-2]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--tls",
+          "--tlsCAFile",
+          "/run/acb-tls/ca.crt",
+          "--host",
+          "mongo-2",
+          "--eval",
+          "db.adminCommand({ping: 1}).ok",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      replicas: 1
+      endpoint_mode: dnsrr
+      placement:
+        constraints:
+          - node.labels.acb.mongo.member == 2
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+
+  mongo-bootstrap:
+    image: mongo:8.0
+    entrypoint: ["/bin/bash", "/run/acb-tls/bootstrap-mongo.sh"]
+    configs:
+      - source: acb-ca
+        target: /run/acb-tls/ca.crt
+      - source: mongo-bootstrap
+        target: /run/acb-tls/bootstrap-mongo.sh
+    networks:
+      - mongo-net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: none
+      placement:
+        constraints:
+          - node.platform.os == linux
+
+  paths:
+    image: ${ACB_PATHS_IMAGE:?Set ACB_PATHS_IMAGE to a published paths API image}
+    environment:
+      MONGO_URI: mongodb://mongo-0:27017,mongo-1:27017,mongo-2:27017/?replicaSet=geoloca-rs&tls=true&tlsCAFile=/run/acb-tls/ca.crt&tlsAllowInvalidCertificates=false&tlsAllowInvalidHostnames=false&w=majority&retryWrites=true
+      MONGO_DATABASE: geolocaacb
+      MONGO_HISTORY_READ_PREFERENCE: secondaryPreferred
+      MONGO_SERVER_SELECTION_TIMEOUT_MS: "30000"
+      ACB_FIRST_PE_RADIUS_M: ${ACB_FIRST_PE_RADIUS_M:-50}
+      ACB_FIRST_PE_MAX_ACCURACY_M: ${ACB_FIRST_PE_MAX_ACCURACY_M:-50}
+    command:
+      - uvicorn
+      - acb_path_lo.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --ssl-certfile
+      - /run/acb-tls/paths.crt
+      - --ssl-keyfile
+      - /run/acb-tls/paths.key
+    ports:
+      - target: 8000
+        published: 8000
+        protocol: tcp
+        mode: ingress
+    secrets:
+      - source: paths-key
+        target: /run/acb-tls/paths.key
+    configs:
+      - source: acb-ca
+        target: /run/acb-tls/ca.crt
+      - source: paths-cert
+        target: /run/acb-tls/paths.crt
+    networks:
+      mongo-net: {}
+      acb-net:
+        aliases: [geoloca-api]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import ssl, urllib.request; c=ssl.create_default_context(cafile='/run/acb-tls/ca.crt'); urllib.request.urlopen('https://geoloca-api:8000/openapi.json', context=c, timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+
+volumes:
+  mongo-0-data:
+    driver: local
+  mongo-1-data:
+    driver: local
+  mongo-2-data:
+    driver: local
+
+configs:
+  acb-ca:
+    external: true
+    name: acb-ca-crt
+  paths-cert:
+    external: true
+    name: acb-paths-crt
+  mongo-bootstrap:
+    file: ./swarm/bootstrap-mongo.sh
+
+secrets:
+  mongo-pem:
+    external: true
+    name: acb-mongo-pem
+  paths-key:
+    external: true
+    name: acb-paths-key
+
+networks:
+  mongo-net:
+    driver: overlay
+    attachable: false
+  acb-net:
+    external: true
