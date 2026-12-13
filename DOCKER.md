@@ -1,5 +1,9 @@
 # Ejecucion con Docker
 
+> Para el stack completo (admin, gateway, web y app de guias), usa
+> `Start-ACB.ps1` en Windows o `Start-ACB.sh` en Linux/macOS desde la raiz del
+> workspace. Este documento describe el arranque aislado de `geolocaACB`.
+
 Desde la raiz del repositorio, inicia MongoDB, la API FastAPI y el servicio GPS
 (con su propio Redis) con:
 
