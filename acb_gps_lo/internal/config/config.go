@@ -15,8 +15,7 @@ import (
 type Config struct {
 	HTTPPort                 int
 	RedisAddr                string
-	RedisSentinelAddrs       []string
-	RedisMasterName          string
+	RedisReadAddr            string
 	RedisDialTimeout         time.Duration
 	RedisPingTimeout         time.Duration
 	ShutdownTimeout          time.Duration
@@ -79,38 +78,16 @@ func Parse(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	host, redisPort, err := net.SplitHostPort(cfg.RedisAddr)
-	if err != nil || host == "" {
-		return Config{}, fmt.Errorf("GPS_REDIS_ADDR must be a host:port address")
-	}
-	number, err := strconv.Atoi(redisPort)
-	if err != nil || number < 1 || number > 65535 {
-		return Config{}, fmt.Errorf("GPS_REDIS_ADDR must contain a valid port")
-	}
-	cfg.RedisMasterName, err = value(lookup, "GPS_REDIS_MASTER_NAME", "acb-gps")
-	if err != nil {
+	if err := validateRedisAddress("GPS_REDIS_ADDR", cfg.RedisAddr); err != nil {
 		return Config{}, err
 	}
-	if strings.ContainsAny(cfg.RedisMasterName, " \t\r\n,") {
-		return Config{}, fmt.Errorf("GPS_REDIS_MASTER_NAME must be a non-empty name")
+	cfg.RedisReadAddr, err = value(lookup, "GPS_REDIS_READ_ADDR", "")
+	if err != nil {
+		return cfg, err
 	}
-	if raw, present := lookup("GPS_REDIS_SENTINEL_ADDRS"); present && strings.TrimSpace(raw) != "" {
-		seen := make(map[string]struct{})
-		for _, addr := range strings.Split(raw, ",") {
-			addr = strings.TrimSpace(addr)
-			sentinelHost, sentinelPort, splitErr := net.SplitHostPort(addr)
-			sentinelPortNumber, portErr := strconv.Atoi(sentinelPort)
-			if splitErr != nil || sentinelHost == "" || portErr != nil || sentinelPortNumber < 1 || sentinelPortNumber > 65535 {
-				return Config{}, fmt.Errorf("GPS_REDIS_SENTINEL_ADDRS must contain valid host:port addresses")
-			}
-			if _, duplicate := seen[addr]; duplicate {
-				return Config{}, fmt.Errorf("GPS_REDIS_SENTINEL_ADDRS must not contain duplicates")
-			}
-			seen[addr] = struct{}{}
-			cfg.RedisSentinelAddrs = append(cfg.RedisSentinelAddrs, addr)
-		}
-		if len(cfg.RedisSentinelAddrs) != 3 {
-			return Config{}, fmt.Errorf("GPS_REDIS_SENTINEL_ADDRS must list all three Sentinels for quorum")
+	if cfg.RedisReadAddr != "" {
+		if err := validateRedisAddress("GPS_REDIS_READ_ADDR", cfg.RedisReadAddr); err != nil {
+			return Config{}, err
 		}
 	}
 	cfg.RedisDialTimeout, err = duration(lookup, "GPS_REDIS_DIAL_TIMEOUT", "2s")
@@ -369,6 +346,18 @@ func value(lookup func(string) (string, bool), name, fallback string) (string, e
 		return "", fmt.Errorf("%s must not be empty", name)
 	}
 	return raw, nil
+}
+
+func validateRedisAddress(name, address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return fmt.Errorf("%s must be a host:port address", name)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 {
+		return fmt.Errorf("%s must contain a valid port", name)
+	}
+	return nil
 }
 
 func duration(lookup func(string) (string, bool), name, fallback string) (time.Duration, error) {

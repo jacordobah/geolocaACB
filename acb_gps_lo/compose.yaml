@@ -9,8 +9,8 @@ x-acb-gps: &acb-gps
     GPS_TLS_KEY_FILE: /run/acb-tls/gps.key
     SSL_CERT_FILE: /run/acb-tls/ca.crt
     GPS_REDIS_TLS_CA_FILE: ""
-    GPS_REDIS_ADDR: acb_gps_redis:6379
-    GPS_REDIS_SENTINEL_ADDRS: ""
+    GPS_REDIS_ADDR: ${GPS_REDIS_ADDR:-acb_gps_redis:6379}
+    GPS_REDIS_READ_ADDR: ${GPS_REDIS_READ_ADDR:-acb_gps_redis_replica_1:6379}
     GPS_REDIS_DIAL_TIMEOUT: ${GPS_REDIS_DIAL_TIMEOUT:-2s}
     GPS_REDIS_PING_TIMEOUT: ${GPS_REDIS_PING_TIMEOUT:-1s}
     GPS_SHUTDOWN_TIMEOUT: ${GPS_SHUTDOWN_TIMEOUT:-20s}
@@ -58,6 +58,8 @@ x-acb-gps: &acb-gps
   depends_on:
     acb_gps_redis:
       condition: service_healthy
+    acb_gps_redis_replica_1:
+      condition: service_healthy
   healthcheck:
     test: ["CMD", "/acb-gps", "healthcheck"]
     interval: 10s
@@ -100,18 +102,55 @@ services:
 
   acb_gps_redis:
     image: redis:8.2.9-bookworm
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --appendfsync
-      - ${REDIS_AOF_FSYNC:-always}
-      - --maxmemory
-      - ${REDIS_MAXMEMORY:-512mb}
-      - --maxmemory-policy
-      - noeviction
+    entrypoint: ["sh", "/usr/local/bin/redis-replica-entrypoint.sh"]
+    environment:
+      GPS_REDIS_ROLE: ${GPS_REDIS_PRIMARY_ROLE:-primary}
+      GPS_REDIS_PRIMARY_ADDR: ${GPS_REDIS_PRIMARY_ADDR:-acb_gps_redis:6379}
+      REDIS_AOF_FSYNC: ${REDIS_AOF_FSYNC:-always}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-512mb}
     volumes:
       - gps-redis-data:/data
+      - ./redis/replica-entrypoint.sh:/usr/local/bin/redis-replica-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      gps-net: {}
+
+  acb_gps_redis_replica_1:
+    image: redis:8.2.9-bookworm
+    entrypoint: ["sh", "/usr/local/bin/redis-replica-entrypoint.sh"]
+    environment:
+      GPS_REDIS_ROLE: ${GPS_REDIS_REPLICA_1_ROLE:-replica}
+      GPS_REDIS_PRIMARY_ADDR: ${GPS_REDIS_PRIMARY_ADDR:-acb_gps_redis:6379}
+      REDIS_AOF_FSYNC: ${REDIS_AOF_FSYNC:-always}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-512mb}
+    volumes:
+      - gps-redis-replica-1-data:/data
+      - ./redis/replica-entrypoint.sh:/usr/local/bin/redis-replica-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      gps-net: {}
+
+  acb_gps_redis_replica_2:
+    image: redis:8.2.9-bookworm
+    entrypoint: ["sh", "/usr/local/bin/redis-replica-entrypoint.sh"]
+    environment:
+      GPS_REDIS_ROLE: ${GPS_REDIS_REPLICA_2_ROLE:-replica}
+      GPS_REDIS_PRIMARY_ADDR: ${GPS_REDIS_PRIMARY_ADDR:-acb_gps_redis:6379}
+      REDIS_AOF_FSYNC: ${REDIS_AOF_FSYNC:-always}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-512mb}
+    volumes:
+      - gps-redis-replica-2-data:/data
+      - ./redis/replica-entrypoint.sh:/usr/local/bin/redis-replica-entrypoint.sh:ro
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -123,6 +162,8 @@ services:
 
 volumes:
   gps-redis-data:
+  gps-redis-replica-1-data:
+  gps-redis-replica-2-data:
 
 configs:
   gps_lb_config:

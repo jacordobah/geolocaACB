@@ -105,12 +105,12 @@ Se analizaron **13 paquetes productivos** (`main` incluido) y un paquete de carg
 | `net/http`, `context`, `encoding/json`, `log/slog` | estándar Go | transporte/observabilidad | servidor, clientes, JSON, cancelación, logs | evita framework HTTP adicional |
 | `github.com/redis/go-redis/v9` | 9.17.3 | dependencia directa | `main`, `redisstore`, pruebas | cliente Redis con contextos y scripting |
 | `xxhash/v2`, `go-rendezvous` | 2.3.0; pseudo-versión indicada | transitivas | `go.sum` vía go-redis | no se importan directamente por la aplicación |
-| Redis | imagen 8.2.9-bookworm fijada por digest | estado operativo persistido | Compose, `redisstore` | claves, hashes/strings, sorted sets, TTL, Lua, AOF, Sentinel HA |
+| Redis | imagen 8.2.9-bookworm fijada por digest | estado operativo persistido | Compose, `redisstore` | claves, hashes/strings, sorted sets, TTL, Lua y AOF local |
 | Lua Redis | versión no declarada por proyecto | scripting embebido | `redisstore/scripts.go`, `delivery_scripts.go` | operaciones de varias claves atómicas |
 | HTTP/1.x REST + JSON | estándar/protocolo | integración | entrada GPS, Paths, Operaciones | interoperabilidad entre componentes |
 | Bearer, HMAC-SHA256, SHA-256 | estándar Go | seguridad | `tracking`, `control`, adaptadores HTTP | credencial por sesión, hash y firmas derivadas |
 | Docker | versión de host no fijada | despliegue | Dockerfile multi-etapa | aislamiento y reproducibilidad |
-| Docker Swarm / Compose | especificación sin versión explícita | orquestación | `compose.swarm.yaml` (HA) y `compose.yaml` (desarrollo local) | tres miembros Redis/Sentinel con constraints, volúmenes locales, secretos y healthchecks |
+| Docker Swarm / Compose | especificación Compose 3.9 en Swarm | orquestación | `compose.swarm.yaml` y `compose.yaml` | réplicas del proceso GPS, Redis primario y dos replicas con volumenes por miembro, placement y healthchecks |
 | Distroless Debian 13 nonroot | digest fijado | imagen runtime | Dockerfile | imagen mínima, sin shell y usuario no privilegiado |
 | `testing`, `httptest`, `go vet`, `-race` | estándar Go | prueba/análisis | archivos `*_test.go` | pruebas unitarias, HTTP, concurrencia y carreras |
 | OpenAPI 3.1 / Markdown / Mermaid | versión OpenAPI 3.1.0 | documentación | `docs/openapi.yaml`, documentos | contratos y transferencia de conocimiento |
@@ -125,7 +125,7 @@ Frente a Python/FastAPI, el servicio no depende de un framework web ni de un ORM
 
 ### Redis y Lua
 
-Redis es un almacén en memoria con persistencia AOF. Aquí retiene datos de seguimiento, no la fuente maestra de rutas. Tres miembros Redis en nodos Swarm distintos usan volúmenes locales independientes; tres Sentinels usan quorum dos para promoción automática. AOF está habilitado con `appendfsync always`; `noeviction` evita expulsar silenciosamente datos bajo presión a cambio de rechazar escrituras. La replicación es asíncrona: la alta disponibilidad no promete RPO cero ni protege ante pérdida de todas las copias.
+Redis es un almacén en memoria con persistencia AOF. Aquí retiene datos de seguimiento, no la fuente maestra de rutas. Se despliega una instancia independiente con volumen local; no hay réplicas ni promoción automática. AOF está habilitado con `appendfsync always`; `noeviction` evita expulsar silenciosamente datos bajo presión a cambio de rechazar escrituras. AOF no protege ante pérdida de la instancia o su volumen; se requieren respaldos externos.
 
 Lua se ejecuta dentro de Redis y serializa un script frente a otros comandos: permite comprobar sesión/secuencia, escribir posición, actualizar historial/estado y registrar eventos como unidad lógica. No ofrece rollback automático ante un error de script ya escrito; por eso el código valida argumentos antes y conserva planes pendientes para recuperación. Una respuesta de red perdida deja resultado incierto: el servicio lee/reconcilia en vez de confirmar a ciegas.
 
@@ -135,7 +135,7 @@ Lua se ejecuta dentro de Redis y serializa un script frente a otros comandos: pe
 
 ### Docker y Compose
 
-El Dockerfile compila en `golang:1.27.3-bookworm` con `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false` y binario reducido; la etapa final es Distroless nonroot. El stack fija tres servicios Redis con volumen local independiente y tres Sentinels distribuidos con constraints por etiqueta de nodo; Redis/Sentinel no publican puertos. Go consulta el primary y verifica quorum Sentinel en readiness. El puerto host de HAProxy se publica en modo host y requiere firewall en despliegues Swarm. AOF `always`, `noeviction`, TLS verificado y réplicas de lectura no eliminan la eventual pérdida de escrituras no replicadas. Python/MongoDB no comparten imagen, red ni volumen por defecto.
+El Dockerfile compila en `golang:1.27.3-bookworm` con `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false` y binario reducido; la etapa final es Distroless nonroot. El stack Swarm conserva las réplicas configurables del proceso GPS, una tarea HAProxy y un Redis primario con dos replicas nativas y volumen local por miembro; las etiquetas de nodo mantienen cada volumen en su host. Redis no publica puertos. Go comprueba el endpoint Redis de escritura en readiness y usa el endpoint fijo de lectura para el historial. El puerto host de HAProxy se publica mediante ingress y requiere las restricciones de red apropiadas. AOF `always` y `noeviction` no sustituyen respaldos; el failover Redis es manual. Python/MongoDB no comparten imagen, red ni volumen por defecto.
 
 ## 6. Patrones y mecanismos
 
@@ -262,31 +262,15 @@ flowchart TB
 ```mermaid
 flowchart LR
   subgraph Swarm[Docker Swarm: tres nodos]
-    subgraph Node1[Node 1]
-      G[GPS / HAProxy]
-      R1[Redis member 1]
-      S1[Sentinel 1]
-      V1[(redis-1 local volume)]
-      R1 --> V1
+    subgraph Node1[Swarm node]
+      G[GPS base + configurable replicas]
+      LB[HAProxy]
+      G --> LB
+      R[Redis standalone]
+      V[(Redis local volume)]
+      R --> V
+      G -->|reads and writes| R
     end
-    subgraph Node2[Node 2]
-      R2[Redis member 2]
-      S2[Sentinel 2]
-      V2[(redis-2 local volume)]
-      R2 --> V2
-    end
-    subgraph Node3[Node 3]
-      R3[Redis member 3]
-      S3[Sentinel 3]
-      V3[(redis-3 local volume)]
-      R3 --> V3
-    end
-    G -->|writes/scripts primary; eligible reads replicas| R1
-    S1 --- S2
-    S2 --- S3
-    S3 --- S1
-    R1 -. replication .-> R2
-    R1 -. replication .-> R3
   end
   HP[Host port 8079; restrict with firewall] --> G
   G -. HTTP configurable .-> GW[Gateway externo]
@@ -321,7 +305,7 @@ flowchart TD
 
 | Decisión | Problema / alternativa | Beneficio y trade-off |
 | --- | --- | --- |
-| Redis Sentinel (3 miembros, 3 nodos) con AOF + `noeviction` | posiciones frecuentes; alternativa MongoDB/BD relacional/eviction | latencia, scripts atómicos y promoción automática; replicación asíncrona, failover sin RPO cero y volúmenes locales |
+| Redis standalone con AOF + `noeviction` | posiciones frecuentes; alternativa MongoDB/BD relacional/eviction | latencia y scripts atómicos; una sola instancia y volumen, sin failover |
 | TTL individual ≥24 h | retención mínima sin borrar al cerrar; alternativa TTL por sesión | cumple retención por captura; deja índices que requieren limpieza acotada |
 | Snapshot por sesión | Python puede editar ruta; alternativa consultar por posición | consistencia histórica y menos HTTP; snapshot consume espacio y exige contrato rico |
 | Lua/CAS | varias claves y concurrencia; alternativa transacciones cliente/locks distribuidos | atomicidad breve y control por secuencia; lógica Redis específica y recuperación compleja |
@@ -335,7 +319,7 @@ Estas son interpretaciones técnicas respaldadas por el código, no necesariamen
 
 **Implementado y conectado:** proceso Docker independiente, salud, Redis, observaciones Bearer, persistencia/TTL/idempotencia, snapshots sintéticos, motor geo, transiciones, outbox, recuperación y despacho opcional. **Implementado pero deshabilitado:** control, lectura, proveedor de identidad simulado de pruebas y contratos administrativos. **Dependencias externas:** propietario del control administrativo, identidad, políticas operativas, expansión del contrato Python, receptor/ack de Operaciones, Gateway/Presentación y TLS.
 
-Riesgos abiertos: Redis Sentinel permite promoción con tres nodos, pero la replicación asíncrona no garantiza conservar escrituras no replicadas ni recuperar de pérdida total de volúmenes; requiere respaldos externos y SAN/secretos Redis configurados. Reservas de idempotencia no tienen política de limpieza final; rutas reales actuales no cumplen `OperationalReady` por faltar versión/estado de asociaciones; Go no verifica confianza global de asociaciones; la semántica de extremos externos es ambigua. En especial, RF-09 describe rutas 542 con inicio en colegio y `OperationalReady` exige que `start_meeting_point_id` sea el primer PE: puede necesitar cambio de contrato y código, no una relajación silenciosa. El historial GPS conserva mínimo 24 h, pero la retención administrativa definitiva y la recuperación ante desastre deben acordarse.
+Riesgos abiertos: Redis es un punto único de fallo y requiere respaldos externos y un procedimiento de restauración. Reservas de idempotencia no tienen política de limpieza final; rutas reales actuales no cumplen `OperationalReady` por faltar versión/estado de asociaciones; Go no verifica confianza global de asociaciones; la semántica de extremos externos es ambigua. En especial, RF-09 describe rutas 542 con inicio en colegio y `OperationalReady` exige que `start_meeting_point_id` sea el primer PE: puede necesitar cambio de contrato y código, no una relajación silenciosa. El historial GPS conserva mínimo 24 h, pero la retención administrativa definitiva y la recuperación ante desastre deben acordarse.
 
 Para una prueba extremo a extremo se necesitan: ruta Python con versión/estado/extremos aptos, política aprobada, proveedor de identidad y secreto, composición que registre control/lectura, canal seguro de token, receptor de Operaciones durable y entorno Docker/red/TLS acordado.
 

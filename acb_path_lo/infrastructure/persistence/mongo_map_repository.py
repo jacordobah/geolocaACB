@@ -65,7 +65,7 @@ class MongoMapRepository:
 
     def _get_first_meeting_point(self, route_id: str) -> FirstMeetingPoint:
         identifier = self._object_id(route_id)
-        route = self.routes.find_one({"_id": identifier})
+        route = self.read_routes.find_one({"_id": identifier})
         if route is None:
             raise RouteNotFound("Geographic route not found")
         reference = route.get("first_meeting_point_id")
@@ -75,7 +75,7 @@ class MongoMapRepository:
             raise FirstMeetingPointNotConfigured("First meeting point is not configured")
         if not isinstance(reference, ObjectId):
             raise InvalidGeographicData("Invalid meeting point reference")
-        point = self.meeting_points.find_one({"_id": reference})
+        point = self.read_meeting_points.find_one({"_id": reference})
         if point is None:
             raise MeetingPointNotFound("Referenced meeting point not found")
         return self._point_result(identifier, point)
@@ -85,7 +85,7 @@ class MongoMapRepository:
 
     def _get_route_endpoints(self, route_id: str) -> RouteEndpointsView:
         identifier = self._object_id(route_id)
-        route = self.routes.find_one({"_id": identifier})
+        route = self.read_routes.find_one({"_id": identifier})
         if route is None:
             raise RouteNotFound("Geographic route not found")
         references = {
@@ -103,7 +103,7 @@ class MongoMapRepository:
                 continue
             if not isinstance(reference, ObjectId):
                 raise InvalidGeographicData("Invalid route endpoint reference")
-            point = self.meeting_points.find_one({"_id": reference})
+            point = self.read_meeting_points.find_one({"_id": reference})
             if point is None:
                 raise MeetingPointNotFound("Referenced meeting point not found")
             name, longitude, latitude = self._point_data(point)
@@ -128,7 +128,7 @@ class MongoMapRepository:
 
     def _get_route(self, route_id: str) -> dict:
         identifier = self._object_id(route_id)
-        route = self.routes.find_one({"_id": identifier})
+        route = self.read_routes.find_one({"_id": identifier})
         if route is None:
             raise RouteNotFound("Geographic route not found")
         references = route.get("meeting_point_ids", [])
@@ -141,7 +141,7 @@ class MongoMapRepository:
 
         points = []
         if references:
-            documents = self.meeting_points.find({"_id": {"$in": list(references)}})
+            documents = self.read_meeting_points.find({"_id": {"$in": list(references)}})
             by_id = {document.get("_id"): document for document in documents}
             for reference in references:
                 point = by_id.get(reference)
@@ -167,8 +167,8 @@ class MongoMapRepository:
         if point is None:
             raise MeetingPointNotFound("Meeting point not found")
         self._point_data(point)
-        # Standalone MongoDB: this CAS is atomic for the route document only.
-        # Point existence was checked above, not transactionally.
+        # This CAS is atomic for the route document only; point existence is not
+        # checked transactionally with the update.
         result = self.routes.update_one(
             {"_id": identifier, "$or": [
                 {"first_meeting_point_id": {"$exists": False}},
@@ -180,9 +180,15 @@ class MongoMapRepository:
         if result.matched_count != 1:
             raise AssociationConflict("Route changed or already has a different association")
 
-    def __init__(self, database: Database, *, ensure_indexes: bool = True):
-        self.routes = database["routes"]
-        self.meeting_points = database["meeting_points"]
+    def __init__(
+        self, database: Database, *, write_database: Database | None = None,
+        ensure_indexes: bool = True,
+    ):
+        self.read_routes = database["routes"]
+        self.read_meeting_points = database["meeting_points"]
+        write_database = write_database or database
+        self.routes = write_database["routes"]
+        self.meeting_points = write_database["meeting_points"]
 
         if not ensure_indexes:
             return
@@ -321,7 +327,7 @@ class MongoMapRepository:
         return reference, metadata
 
     async def list_routes(self) -> list[dict]:
-        return await asyncio.to_thread(self._list_documents, self.routes)
+        return await asyncio.to_thread(self._list_documents, self.read_routes)
 
     async def find_routes_by_codes(self, code: str, route_code: str) -> list[dict]:
         return await asyncio.to_thread(
@@ -331,14 +337,14 @@ class MongoMapRepository:
     def _find_routes_by_codes(self, code: str, route_code: str) -> list[dict]:
         return [
             self._serialize(document)
-            for document in self.routes.find({
+            for document in self.read_routes.find({
                 "code": code,
                 "route_code": route_code,
             })
         ]
 
     async def list_meeting_points(self) -> list[dict]:
-        return await asyncio.to_thread(self._list_documents, self.meeting_points)
+        return await asyncio.to_thread(self._list_documents, self.read_meeting_points)
 
     @classmethod
     def _list_documents(cls, collection) -> list[dict]:

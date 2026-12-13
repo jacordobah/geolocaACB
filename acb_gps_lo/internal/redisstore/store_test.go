@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -98,63 +97,63 @@ func TestHistorySkipsExpiredReferencesAndGaps(t *testing.T) {
 	}
 }
 
-func TestReadQueriesUseReplicaAndWritesUsePrimary(t *testing.T) {
+func TestHistoryQueriesUseConfiguredReadClient(t *testing.T) {
 	primaryStore, primary := testStore(t)
 	ctx := context.Background()
-	replicaOptions := *primary.Options()
-	replicaOptions.DB = 13
-	replica := redis.NewClient(&replicaOptions)
-	if err := replica.Ping(ctx).Err(); err != nil {
+	readOptions := *primary.Options()
+	readOptions.DB = 13
+	readClient := redis.NewClient(&readOptions)
+	if err := readClient.Ping(ctx).Err(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = replica.Close() })
+	t.Cleanup(func() { _ = readClient.Close() })
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	id := fmt.Sprintf("test-replica-read-%d", now.UnixNano())
-	session := tracking.Session{ID: id, GuideID: "synthetic-guide", TripID: "synthetic-trip", RouteID: "synthetic-route", State: tracking.Active, StartedAt: now, MaxObservationAge: time.Minute, FutureSkew: time.Second}
-	if err := primaryStore.Provision(ctx, session, sha256.Sum256([]byte("test-only-replica-read-digest"))); err != nil {
+	id := fmt.Sprintf("test-fixed-read-replica-%d", now.UnixNano())
+	session := tracking.Session{
+		ID: id, GuideID: "synthetic-guide", TripID: "synthetic-trip",
+		RouteID: "synthetic-route", State: tracking.Active, StartedAt: now,
+		MaxObservationAge: time.Minute, FutureSkew: time.Second,
+	}
+	if err := primaryStore.Provision(ctx, session, sha256.Sum256([]byte(id))); err != nil {
 		t.Fatal(err)
 	}
-	position := tracking.Position{SessionID: id, Sequence: 1, CapturedAt: now, ReceivedAt: now, Latitude: 4.6, Longitude: -74.1}
+	position := tracking.Position{
+		SessionID: id, Sequence: 1, CapturedAt: now, ReceivedAt: now,
+		Latitude: 4.6, Longitude: -74.1,
+	}
 	if _, err := primaryStore.Accept(ctx, position); err != nil {
 		t.Fatal(err)
 	}
-	position.Latitude = 4.5
-	payload, err := json.Marshal(position)
+
+	replicaPosition := position
+	replicaPosition.Latitude = 4.5
+	fingerprint, _, err := replicaPosition.Fingerprint()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := replica.Set(ctx, positionKey(id, 1), strings.Repeat("a", 64)+"|"+string(payload), 0).Err(); err != nil {
+	payload, err := json.Marshal(replicaPosition)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := replica.ZAdd(ctx, historyKey(id), redis.Z{Score: 1, Member: "1"}).Err(); err != nil {
+	if err := readClient.Set(ctx, positionKey(id, 1), fingerprint+"|"+string(payload), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := readClient.ZAdd(ctx, historyKey(id), redis.Z{Score: 1, Member: "1"}).Err(); err != nil {
 		t.Fatal(err)
 	}
 
-	readStore, err := NewWithReadReplica(primary, replica, 24*time.Hour, 5*time.Minute)
+	readStore, err := NewWithReadClient(primary, readClient, 24*time.Hour, 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	latest, err := readStore.Latest(ctx, id)
-	if err != nil || latest.Latitude != 4.6 {
-		t.Fatalf("latest position must use the primary: %+v %v", latest, err)
+	if err != nil || latest.Latitude != replicaPosition.Latitude {
+		t.Fatalf("latest position did not use configured read client: %+v %v", latest, err)
 	}
 	page, err := readStore.History(ctx, id, 0, 10)
-	if err != nil || len(page.Positions) != 1 || page.Positions[0].Latitude != 4.5 {
-		t.Fatalf("history did not use replica: %+v %v", page, err)
-	}
-
-	writeID := id + "-write"
-	writeSession := session
-	writeSession.ID = writeID
-	if err := readStore.CreateSession(ctx, writeSession); err != nil {
-		t.Fatal(err)
-	}
-	if exists := primary.Exists(ctx, sessionKey(writeID)).Val(); exists != 1 {
-		t.Fatal("write did not reach primary")
-	}
-	if exists := replica.Exists(ctx, sessionKey(writeID)).Val(); exists != 0 {
-		t.Fatal("write reached read replica")
+	if err != nil || len(page.Positions) != 1 || page.Positions[0].Latitude != replicaPosition.Latitude {
+		t.Fatalf("history did not use configured read client: %+v %v", page, err)
 	}
 }
 

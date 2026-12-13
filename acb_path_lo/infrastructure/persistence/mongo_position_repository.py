@@ -12,8 +12,12 @@ from ...domain.tracking_errors import TrackingStoreUnavailable
 
 
 class MongoPositionRepository:
-    def __init__(self, database):
+    def __init__(self, database, *, write_database=None):
         self.collection = database.get_collection(
+            "gps_positions", codec_options=CodecOptions(tz_aware=True, tzinfo=UTC),
+            write_concern=WriteConcern(w=1, j=True))
+        write_database = write_database or database
+        self.write_collection = write_database.get_collection(
             "gps_positions", codec_options=CodecOptions(tz_aware=True, tzinfo=UTC),
             write_concern=WriteConcern(w=1, j=True))
         self.collection.create_index([("tracking_id", ASCENDING), ("sequence", ASCENDING)],
@@ -21,15 +25,16 @@ class MongoPositionRepository:
         self.collection.create_index("expires_at", expireAfterSeconds=0)
 
     async def ensure(self, position: GpsPosition) -> None:
+        write_collection = getattr(self, "write_collection", self.collection)
         try:
-            await asyncio.to_thread(self.collection.insert_one, asdict(position))
+            await asyncio.to_thread(write_collection.insert_one, asdict(position))
             return
         except DuplicateKeyError:
             pass
         except PyMongoError as error:
             # An acknowledgement failure may follow a successful insert.
             try:
-                existing = await asyncio.to_thread(self.collection.find_one,
+                existing = await asyncio.to_thread(write_collection.find_one,
                     {"tracking_id": position.tracking_id, "sequence": position.sequence})
             except PyMongoError:
                 raise TrackingStoreUnavailable() from error
@@ -39,7 +44,7 @@ class MongoPositionRepository:
                 return
             raise TrackingStoreUnavailable() from error
         try:
-            existing = await asyncio.to_thread(self.collection.find_one,
+            existing = await asyncio.to_thread(write_collection.find_one,
                 {"tracking_id": position.tracking_id, "sequence": position.sequence})
         except PyMongoError as error:
             raise TrackingStoreUnavailable() from error

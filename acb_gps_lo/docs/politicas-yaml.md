@@ -48,6 +48,6 @@ Las pruebas y las herramientas internas aún pueden construir instantáneas sint
 - La clave de registro sin TTL crece una vez por definición publicada; se necesita gestión operacional y respaldo del volumen. `noeviction` evita expulsión anticipada por Redis, pero no garantiza disponibilidad si se agota la memoria.
 - El control administrativo permanece deshabilitado por falta de verificador de identidad y contrato del controlador. La ruta real debe cumplir `OperationalReady`; Python todavía no ofrece todos los campos necesarios.
 - El conflicto conocido de `accuracy_m=0` queda fuera de este incremento.
-- La replicación Sentinel es asíncrona: AOF `appendfsync always` y tres volúmenes locales no cubren la pérdida de escrituras aún no replicadas ni la pérdida simultánea de nodos. Mantenga respaldos externos; Sentinel no implica RPO cero.
+- Redis usa un primario y dos replicas nativas en Compose local/Swarm; la replicacion es asincrona y el failover manual. AOF no sustituye un respaldo ni protege ante pérdida de volumen. Mantenga respaldos externos y un procedimiento de restauración.
 
 Código: `internal/policies/catalog.go`, `internal/tracking/snapshot.go`, `internal/control/control.go`, `internal/redisstore/policies.go`, `cmd/acb-gps/main.go`.

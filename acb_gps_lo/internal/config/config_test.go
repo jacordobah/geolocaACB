@@ -92,8 +92,7 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 	if defaults.ReadPageLimit != 100 || defaults.ReadMaxResponseBytes != 1<<20 || defaults.ReadRequestTimeout != 5*time.Second {
 		t.Fatalf("read defaults: %+v", defaults)
 	}
-	if defaults.HTTPPort != 8080 || defaults.RedisAddr != "redis:6379" ||
-		defaults.RedisMasterName != "acb-gps" || len(defaults.RedisSentinelAddrs) != 0 ||
+	if defaults.HTTPPort != 8080 || defaults.RedisAddr != "redis:6379" || defaults.RedisReadAddr != "" ||
 		defaults.RedisDialTimeout != 2*time.Second ||
 		defaults.RedisPingTimeout != time.Second ||
 		defaults.ShutdownTimeout != 20*time.Second ||
@@ -103,7 +102,7 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 	}
 
 	cfg, err := Parse(lookup(map[string]string{
-		"GPS_HTTP_PORT": "9090", "GPS_REDIS_ADDR": "[::1]:6380",
+		"GPS_HTTP_PORT": "9090", "GPS_REDIS_ADDR": "[::1]:6380", "GPS_REDIS_READ_ADDR": "redis-reader:6381",
 		"GPS_REDIS_DIAL_TIMEOUT": "500ms", "GPS_REDIS_PING_TIMEOUT": "250ms",
 		"GPS_SHUTDOWN_TIMEOUT":    "3s",
 		"GPS_GATEWAY_BASE_URL":    "http://gateway.test:8000/",
@@ -114,55 +113,13 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.HTTPPort != 9090 || cfg.RedisAddr != "[::1]:6380" ||
+	if cfg.HTTPPort != 9090 || cfg.RedisAddr != "[::1]:6380" || cfg.RedisReadAddr != "redis-reader:6381" ||
 		cfg.RedisDialTimeout != 500*time.Millisecond ||
 		cfg.RedisPingTimeout != 250*time.Millisecond ||
 		cfg.ShutdownTimeout != 3*time.Second ||
 		cfg.GatewayBaseURL != "http://gateway.test:8000" || cfg.GatewayRoutesPath != "/routes/api/v1/routes/{route_id}" ||
 		cfg.PathsHTTPTimeout != 700*time.Millisecond || cfg.PathsMaxResponseBytes != 4096 || cfg.GPSRetention != 48*time.Hour || cfg.GPSSafetyMargin != 0 {
 		t.Fatalf("unexpected overrides: %+v", cfg)
-	}
-}
-
-func TestRedisStandaloneConfiguration(t *testing.T) {
-	cfg, err := Parse(lookup(map[string]string{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.RedisSentinelAddrs) != 0 {
-		t.Fatalf("unexpected standalone Redis configuration: %+v", cfg)
-	}
-}
-
-func TestRedisSentinelQuorumConfiguration(t *testing.T) {
-	values := map[string]string{
-		"GPS_REDIS_SENTINEL_ADDRS": "redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379",
-		"GPS_REDIS_MASTER_NAME":    "acb-gps",
-	}
-	cfg, err := Parse(lookup(values))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.RedisMasterName != "acb-gps" || len(cfg.RedisSentinelAddrs) != 3 {
-		t.Fatalf("unexpected Sentinel configuration: %+v", cfg)
-	}
-
-	for _, invalid := range []map[string]string{
-		{"GPS_REDIS_SENTINEL_ADDRS": "one:26379,two:26379"},
-		{"GPS_REDIS_SENTINEL_ADDRS": "one:26379,two:26379,one:26379"},
-		{"GPS_REDIS_SENTINEL_ADDRS": "one:26379,two:zero,three:26379"},
-		{"GPS_REDIS_MASTER_NAME": "invalid name"},
-	} {
-		copy := map[string]string{}
-		for key, value := range values {
-			copy[key] = value
-		}
-		for key, value := range invalid {
-			copy[key] = value
-		}
-		if _, err := Parse(lookup(copy)); err == nil {
-			t.Fatalf("invalid Redis HA configuration accepted: %v", invalid)
-		}
 	}
 }
 
@@ -177,6 +134,8 @@ func TestParseRejectsInvalidValues(t *testing.T) {
 		{"missing redis host", "GPS_REDIS_ADDR", ":6379"},
 		{"missing redis port", "GPS_REDIS_ADDR", "redis"},
 		{"invalid redis port", "GPS_REDIS_ADDR", "redis:zero"},
+		{"missing replica host", "GPS_REDIS_READ_ADDR", ":6379"},
+		{"invalid replica port", "GPS_REDIS_READ_ADDR", "redis-reader:zero"},
 		{"zero dial timeout", "GPS_REDIS_DIAL_TIMEOUT", "0s"},
 		{"negative ping timeout", "GPS_REDIS_PING_TIMEOUT", "-1s"},
 		{"invalid shutdown timeout", "GPS_SHUTDOWN_TIMEOUT", "twenty"},
