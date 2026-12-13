@@ -16,7 +16,8 @@ class MongoPositionRepository:
         self.collection = database.get_collection(
             "gps_positions", codec_options=CodecOptions(tz_aware=True, tzinfo=UTC),
             write_concern=WriteConcern(w=1, j=True))
-        write_database = write_database or database
+        if write_database is None:
+            write_database = database
         self.write_collection = write_database.get_collection(
             "gps_positions", codec_options=CodecOptions(tz_aware=True, tzinfo=UTC),
             write_concern=WriteConcern(w=1, j=True))

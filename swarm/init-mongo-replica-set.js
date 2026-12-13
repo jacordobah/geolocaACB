@@ -25,9 +25,10 @@ const deadline = Date.now() + 300000;
 while (Date.now() < deadline) {
   try {
     const members = rs.status().members;
-    if (members.length === 3 && members.every((member) =>
-      member.stateStr === "PRIMARY" || member.stateStr === "SECONDARY")) {
-      print("MongoDB replica set is initialized and all three members are active");
+    const primaries = members.filter((member) => member.stateStr === "PRIMARY");
+    const secondaries = members.filter((member) => member.stateStr === "SECONDARY");
+    if (members.length === 3 && primaries.length === 1 && secondaries.length === 2) {
+      print("MongoDB replica set has one primary and two active secondary members");
       quit(0);
     }
   } catch (error) {

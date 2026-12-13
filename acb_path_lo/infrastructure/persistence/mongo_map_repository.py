@@ -186,7 +186,8 @@ class MongoMapRepository:
     ):
         self.read_routes = database["routes"]
         self.read_meeting_points = database["meeting_points"]
-        write_database = write_database or database
+        if write_database is None:
+            write_database = database
         self.routes = write_database["routes"]
         self.meeting_points = write_database["meeting_points"]
 
