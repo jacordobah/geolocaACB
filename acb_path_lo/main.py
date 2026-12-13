@@ -43,17 +43,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         os.getenv("MONGO_URI", "mongodb://localhost:27017"),
         serverSelectionTimeoutMS=5000,
     )
+    read_client = MongoClient(
+        os.getenv("MONGO_READ_URI", os.getenv("MONGO_URI", "mongodb://localhost:27017")),
+        serverSelectionTimeoutMS=5000,
+    )
     try:
         client.admin.command("ping")
+        write_database = client[os.getenv("MONGO_DATABASE", "geolocaacb")]
+        read_database = read_client[os.getenv("MONGO_DATABASE", "geolocaacb")]
+        read_client.admin.command("ping")
         app.state.map_repository = MongoMapRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
+            read_database, write_database=write_database
         )
-        app.state.route_status_repository = MongoRouteStatusRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
-        )
-        app.state.tracking_repository = MongoTrackingRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
-        )
+        app.state.route_status_repository = MongoRouteStatusRepository(write_database)
+        app.state.tracking_repository = MongoTrackingRepository(write_database)
         app.state.tracking_control_index_ready = False
         if app.state.tracking_service_hash is not None and app.state.tracking_issuance_key is not None:
             try:
@@ -62,10 +65,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             except TrackingStoreUnavailable:
                 pass
         app.state.position_repository = MongoPositionRepository(
-            client[os.getenv("MONGO_DATABASE", "geolocaacb")]
+            read_database, write_database=write_database
         )
         yield
     finally:
+        read_client.close()
         client.close()
 
 

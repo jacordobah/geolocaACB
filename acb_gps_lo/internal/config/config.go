@@ -15,6 +15,7 @@ import (
 type Config struct {
 	HTTPPort                 int
 	RedisAddr                string
+	RedisReadAddr            string
 	RedisDialTimeout         time.Duration
 	RedisPingTimeout         time.Duration
 	ShutdownTimeout          time.Duration
@@ -77,15 +78,18 @@ func Parse(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	host, redisPort, err := net.SplitHostPort(cfg.RedisAddr)
-	if err != nil || host == "" {
-		return Config{}, fmt.Errorf("GPS_REDIS_ADDR must be a host:port address")
+	if err := validateRedisAddress("GPS_REDIS_ADDR", cfg.RedisAddr); err != nil {
+		return Config{}, err
 	}
-	number, err := strconv.Atoi(redisPort)
-	if err != nil || number < 1 || number > 65535 {
-		return Config{}, fmt.Errorf("GPS_REDIS_ADDR must contain a valid port")
+	cfg.RedisReadAddr, err = value(lookup, "GPS_REDIS_READ_ADDR", "")
+	if err != nil {
+		return cfg, err
 	}
-
+	if cfg.RedisReadAddr != "" {
+		if err := validateRedisAddress("GPS_REDIS_READ_ADDR", cfg.RedisReadAddr); err != nil {
+			return Config{}, err
+		}
+	}
 	cfg.RedisDialTimeout, err = duration(lookup, "GPS_REDIS_DIAL_TIMEOUT", "2s")
 	if err != nil {
 		return Config{}, err
@@ -342,6 +346,18 @@ func value(lookup func(string) (string, bool), name, fallback string) (string, e
 		return "", fmt.Errorf("%s must not be empty", name)
 	}
 	return raw, nil
+}
+
+func validateRedisAddress(name, address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return fmt.Errorf("%s must be a host:port address", name)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 {
+		return fmt.Errorf("%s must contain a valid port", name)
+	}
+	return nil
 }
 
 func duration(lookup func(string) (string, bool), name, fallback string) (time.Duration, error) {

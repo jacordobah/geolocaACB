@@ -70,6 +70,7 @@ func run(logger *slog.Logger, args []string) error {
 		Addr: cfg.RedisAddr, DialTimeout: cfg.RedisDialTimeout,
 		ReadTimeout: cfg.RedisPingTimeout, WriteTimeout: cfg.RedisPingTimeout,
 	}
+	var tlsConfig *tls.Config
 	if caFile := os.Getenv("GPS_REDIS_TLS_CA_FILE"); caFile != "" {
 		roots := x509.NewCertPool()
 		pem, err := os.ReadFile(caFile)
@@ -79,15 +80,35 @@ func run(logger *slog.Logger, args []string) error {
 		if !roots.AppendCertsFromPEM(pem) {
 			return fmt.Errorf("Redis TLS CA contains no certificates")
 		}
+		tlsConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	}
+	if tlsConfig != nil {
 		host, _, err := net.SplitHostPort(cfg.RedisAddr)
 		if err != nil {
 			return err
 		}
-		redisOptions.TLSConfig = &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12}
+		tlsConfig.ServerName = host
+		redisOptions.TLSConfig = tlsConfig
 	}
 	client := redis.NewClient(redisOptions)
 	defer client.Close()
-	store, err := redisstore.New(client, cfg.GPSRetention, cfg.GPSSafetyMargin)
+	readClient := client
+	if cfg.RedisReadAddr != "" {
+		readOptions := *redisOptions
+		readOptions.Addr = cfg.RedisReadAddr
+		if tlsConfig != nil {
+			host, _, err := net.SplitHostPort(cfg.RedisReadAddr)
+			if err != nil {
+				return err
+			}
+			readTLSConfig := tlsConfig.Clone()
+			readTLSConfig.ServerName = host
+			readOptions.TLSConfig = readTLSConfig
+		}
+		readClient = redis.NewClient(&readOptions)
+		defer readClient.Close()
+	}
+	store, err := redisstore.NewWithReadClient(client, readClient, cfg.GPSRetention, cfg.GPSSafetyMargin)
 	if err != nil {
 		return err
 	}

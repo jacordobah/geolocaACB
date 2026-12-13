@@ -3,6 +3,7 @@ package redisstore
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -93,6 +94,66 @@ func TestHistorySkipsExpiredReferencesAndGaps(t *testing.T) {
 	page, err = s.History(ctx, id, 3, 1)
 	if err != nil || len(page.Positions) != 0 || page.HasMore {
 		t.Fatalf("stale cleanup: %+v %v", page, err)
+	}
+}
+
+func TestHistoryQueriesUseConfiguredReadClient(t *testing.T) {
+	primaryStore, primary := testStore(t)
+	ctx := context.Background()
+	readOptions := *primary.Options()
+	readOptions.DB = 13
+	readClient := redis.NewClient(&readOptions)
+	if err := readClient.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = readClient.Close() })
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	id := fmt.Sprintf("test-fixed-read-replica-%d", now.UnixNano())
+	session := tracking.Session{
+		ID: id, GuideID: "synthetic-guide", TripID: "synthetic-trip",
+		RouteID: "synthetic-route", State: tracking.Active, StartedAt: now,
+		MaxObservationAge: time.Minute, FutureSkew: time.Second,
+	}
+	if err := primaryStore.Provision(ctx, session, sha256.Sum256([]byte(id))); err != nil {
+		t.Fatal(err)
+	}
+	position := tracking.Position{
+		SessionID: id, Sequence: 1, CapturedAt: now, ReceivedAt: now,
+		Latitude: 4.6, Longitude: -74.1,
+	}
+	if _, err := primaryStore.Accept(ctx, position); err != nil {
+		t.Fatal(err)
+	}
+
+	replicaPosition := position
+	replicaPosition.Latitude = 4.5
+	fingerprint, _, err := replicaPosition.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(replicaPosition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := readClient.Set(ctx, positionKey(id, 1), fingerprint+"|"+string(payload), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := readClient.ZAdd(ctx, historyKey(id), redis.Z{Score: 1, Member: "1"}).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	readStore, err := NewWithReadClient(primary, readClient, 24*time.Hour, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest, err := readStore.Latest(ctx, id)
+	if err != nil || latest.Latitude != replicaPosition.Latitude {
+		t.Fatalf("latest position did not use configured read client: %+v %v", latest, err)
+	}
+	page, err := readStore.History(ctx, id, 0, 10)
+	if err != nil || len(page.Positions) != 1 || page.Positions[0].Latitude != replicaPosition.Latitude {
+		t.Fatalf("history did not use configured read client: %+v %v", page, err)
 	}
 }
 

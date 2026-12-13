@@ -48,6 +48,6 @@ Las pruebas y las herramientas internas aún pueden construir instantáneas sint
 - La clave de registro sin TTL crece una vez por definición publicada; se necesita gestión operacional y respaldo del volumen. `noeviction` evita expulsión anticipada por Redis, pero no garantiza disponibilidad si se agota la memoria.
 - El control administrativo permanece deshabilitado por falta de verificador de identidad y contrato del controlador. La ruta real debe cumplir `OperationalReady`; Python todavía no ofrece todos los campos necesarios.
 - El conflicto conocido de `accuracy_m=0` queda fuera de este incremento.
-- La garantía de durabilidad de Redis standalone no cubre pérdida del nodo/volumen ni todos los cortes de energía. AOF `appendfsync always` reduce la ventana bajo las condiciones de despliegue, pero no equivale a respaldo o alta disponibilidad.
+- Redis usa un primario y dos replicas nativas en Compose local/Swarm; la replicacion es asincrona y el failover manual. AOF no sustituye un respaldo ni protege ante pérdida de volumen. Mantenga respaldos externos y un procedimiento de restauración.
 
 Código: `internal/policies/catalog.go`, `internal/tracking/snapshot.go`, `internal/control/control.go`, `internal/redisstore/policies.go`, `cmd/acb-gps/main.go`.

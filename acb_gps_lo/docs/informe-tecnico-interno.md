@@ -105,12 +105,12 @@ Se analizaron **13 paquetes productivos** (`main` incluido) y un paquete de carg
 | `net/http`, `context`, `encoding/json`, `log/slog` | estándar Go | transporte/observabilidad | servidor, clientes, JSON, cancelación, logs | evita framework HTTP adicional |
 | `github.com/redis/go-redis/v9` | 9.17.3 | dependencia directa | `main`, `redisstore`, pruebas | cliente Redis con contextos y scripting |
 | `xxhash/v2`, `go-rendezvous` | 2.3.0; pseudo-versión indicada | transitivas | `go.sum` vía go-redis | no se importan directamente por la aplicación |
-| Redis | imagen 8.2.9-bookworm fijada por digest | almacenamiento temporal | Compose, `redisstore` | claves, hashes/strings, sorted sets, TTL, Lua, AOF |
+| Redis | imagen 8.2.9-bookworm fijada por digest | estado operativo persistido | Compose, `redisstore` | claves, hashes/strings, sorted sets, TTL, Lua y AOF local |
 | Lua Redis | versión no declarada por proyecto | scripting embebido | `redisstore/scripts.go`, `delivery_scripts.go` | operaciones de varias claves atómicas |
 | HTTP/1.x REST + JSON | estándar/protocolo | integración | entrada GPS, Paths, Operaciones | interoperabilidad entre componentes |
 | Bearer, HMAC-SHA256, SHA-256 | estándar Go | seguridad | `tracking`, `control`, adaptadores HTTP | credencial por sesión, hash y firmas derivadas |
 | Docker | versión de host no fijada | despliegue | Dockerfile multi-etapa | aislamiento y reproducibilidad |
-| Compose | especificación sin versión explícita | orquestación local | `compose.yaml` | red/volumen/healthchecks independientes |
+| Docker Swarm / Compose | especificación Compose 3.9 en Swarm | orquestación | `compose.swarm.yaml` y `compose.yaml` | réplicas del proceso GPS, Redis primario y dos replicas con volumenes por miembro, placement y healthchecks |
 | Distroless Debian 13 nonroot | digest fijado | imagen runtime | Dockerfile | imagen mínima, sin shell y usuario no privilegiado |
 | `testing`, `httptest`, `go vet`, `-race` | estándar Go | prueba/análisis | archivos `*_test.go` | pruebas unitarias, HTTP, concurrencia y carreras |
 | OpenAPI 3.1 / Markdown / Mermaid | versión OpenAPI 3.1.0 | documentación | `docs/openapi.yaml`, documentos | contratos y transferencia de conocimiento |
@@ -125,7 +125,7 @@ Frente a Python/FastAPI, el servicio no depende de un framework web ni de un ORM
 
 ### Redis y Lua
 
-Redis es un almacén en memoria con persistencia opcional. Aquí retiene datos de seguimiento, no la fuente maestra de rutas. AOF está habilitado con `appendfsync always`; `noeviction` evita expulsar silenciosamente datos bajo presión, a cambio de rechazar escrituras cuando no hay memoria ([`compose.yaml:52`](../compose.yaml)). Eso reduce pérdida por caída de proceso, pero no protege contra pérdida de nodo o volumen.
+Redis es un almacén en memoria con persistencia AOF. Aquí retiene datos de seguimiento, no la fuente maestra de rutas. Se despliega una instancia independiente con volumen local; no hay réplicas ni promoción automática. AOF está habilitado con `appendfsync always`; `noeviction` evita expulsar silenciosamente datos bajo presión a cambio de rechazar escrituras. AOF no protege ante pérdida de la instancia o su volumen; se requieren respaldos externos.
 
 Lua se ejecuta dentro de Redis y serializa un script frente a otros comandos: permite comprobar sesión/secuencia, escribir posición, actualizar historial/estado y registrar eventos como unidad lógica. No ofrece rollback automático ante un error de script ya escrito; por eso el código valida argumentos antes y conserva planes pendientes para recuperación. Una respuesta de red perdida deja resultado incierto: el servicio lee/reconcilia en vez de confirmar a ciegas.
 
@@ -135,7 +135,7 @@ Lua se ejecuta dentro de Redis y serializa un script frente a otros comandos: pe
 
 ### Docker y Compose
 
-El Dockerfile compila en `golang:1.27.3-bookworm` con `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false` y binario reducido; la etapa final es Distroless nonroot. Compose crea los contenedores `acb_gps_lo` y `acb_gps_redis`, red privada `gps-net` y volumen `gps-redis-data`. Go publica sólo `127.0.0.1:8079` hacia el host; Redis no publica puerto. Un healthcheck propio consulta readiness y el de Redis ejecuta `redis-cli ping`. Python/MongoDB no comparten imagen, red ni volumen por defecto.
+El Dockerfile compila en `golang:1.27.3-bookworm` con `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false` y binario reducido; la etapa final es Distroless nonroot. El stack Swarm conserva las réplicas configurables del proceso GPS, una tarea HAProxy y un Redis primario con dos replicas nativas y volumen local por miembro; las etiquetas de nodo mantienen cada volumen en su host. Redis no publica puertos. Go comprueba el endpoint Redis de escritura en readiness y usa el endpoint fijo de lectura para el historial. El puerto host de HAProxy se publica mediante ingress y requiere las restricciones de red apropiadas. AOF `always` y `noeviction` no sustituyen respaldos; el failover Redis es manual. Python/MongoDB no comparten imagen, red ni volumen por defecto.
 
 ## 6. Patrones y mecanismos
 
@@ -261,16 +261,18 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  subgraph Host[Host Docker]
-    subgraph Net[gps-net privada]
-      G[Contenedor gps\nGo / Distroless nonroot\n:8080]
-      R[Contenedor redis\nRedis 8.2.9 :6379]
-      V[(Volumen gps-redis-data)]
-      G --> R
+  subgraph Swarm[Docker Swarm: tres nodos]
+    subgraph Node1[Swarm node]
+      G[GPS base + configurable replicas]
+      LB[HAProxy]
+      G --> LB
+      R[Redis standalone]
+      V[(Redis local volume)]
       R --> V
+      G -->|reads and writes| R
     end
-    HP[127.0.0.1:8079] --> G
   end
+  HP[Host port 8079; restrict with firewall] --> G
   G -. HTTP configurable .-> GW[Gateway externo]
   GW -.-> PY[Python externo]
   GW -.-> OP[Operaciones externa]
@@ -303,7 +305,7 @@ flowchart TD
 
 | Decisión | Problema / alternativa | Beneficio y trade-off |
 | --- | --- | --- |
-| Redis temporal con AOF + `noeviction` | posiciones frecuentes; alternativa MongoDB/BD relacional/eviction | latencia y scripts atómicos; memoria finita, pérdida de nodo no cubierta |
+| Redis standalone con AOF + `noeviction` | posiciones frecuentes; alternativa MongoDB/BD relacional/eviction | latencia y scripts atómicos; una sola instancia y volumen, sin failover |
 | TTL individual ≥24 h | retención mínima sin borrar al cerrar; alternativa TTL por sesión | cumple retención por captura; deja índices que requieren limpieza acotada |
 | Snapshot por sesión | Python puede editar ruta; alternativa consultar por posición | consistencia histórica y menos HTTP; snapshot consume espacio y exige contrato rico |
 | Lua/CAS | varias claves y concurrencia; alternativa transacciones cliente/locks distribuidos | atomicidad breve y control por secuencia; lógica Redis específica y recuperación compleja |
@@ -317,7 +319,7 @@ Estas son interpretaciones técnicas respaldadas por el código, no necesariamen
 
 **Implementado y conectado:** proceso Docker independiente, salud, Redis, observaciones Bearer, persistencia/TTL/idempotencia, snapshots sintéticos, motor geo, transiciones, outbox, recuperación y despacho opcional. **Implementado pero deshabilitado:** control, lectura, proveedor de identidad simulado de pruebas y contratos administrativos. **Dependencias externas:** propietario del control administrativo, identidad, políticas operativas, expansión del contrato Python, receptor/ack de Operaciones, Gateway/Presentación y TLS.
 
-Riesgos abiertos: Redis standalone no garantiza recuperación ante pérdida de volumen; reservas de idempotencia no tienen política de limpieza final; rutas reales actuales no cumplen `OperationalReady` por faltar versión/estado de asociaciones; Go no verifica confianza global de asociaciones; la semántica de extremos externos es ambigua. En especial, RF-09 describe rutas 542 con inicio en colegio y `OperationalReady` exige que `start_meeting_point_id` sea el primer PE: puede necesitar cambio de contrato y código, no una relajación silenciosa. El historial GPS conserva mínimo 24 h, pero la retención administrativa definitiva y la recuperación ante desastre deben acordarse.
+Riesgos abiertos: Redis es un punto único de fallo y requiere respaldos externos y un procedimiento de restauración. Reservas de idempotencia no tienen política de limpieza final; rutas reales actuales no cumplen `OperationalReady` por faltar versión/estado de asociaciones; Go no verifica confianza global de asociaciones; la semántica de extremos externos es ambigua. En especial, RF-09 describe rutas 542 con inicio en colegio y `OperationalReady` exige que `start_meeting_point_id` sea el primer PE: puede necesitar cambio de contrato y código, no una relajación silenciosa. El historial GPS conserva mínimo 24 h, pero la retención administrativa definitiva y la recuperación ante desastre deben acordarse.
 
 Para una prueba extremo a extremo se necesitan: ruta Python con versión/estado/extremos aptos, política aprobada, proveedor de identidad y secreto, composición que registre control/lectura, canal seguro de token, receptor de Operaciones durable y entorno Docker/red/TLS acordado.
 

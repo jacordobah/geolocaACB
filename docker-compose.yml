@@ -1,10 +1,7 @@
-include:
-  - path: ./acb_gps_lo/compose.yaml
-
 services:
   acb_mongo_db:
     image: mongo:8.0
-    command: ["mongod", "--bind_ip_all", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/acb-tls/mongo.pem", "--tlsCAFile", "/run/acb-tls/ca.crt", "--tlsAllowConnectionsWithoutCertificates"]
+    command: ["mongod", "--bind_ip_all", "--replSet", "acb-geoloca-rs", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/acb-tls/mongo.pem", "--tlsCAFile", "/run/acb-tls/ca.crt", "--tlsAllowConnectionsWithoutCertificates"]
     ports:
       - "127.0.0.1:27017:27017"
     volumes:
@@ -18,12 +15,57 @@ services:
       retries: 5
       start_period: 10s
 
+  acb_mongo_replica_1:
+    image: mongo:8.0
+    command: ["mongod", "--bind_ip_all", "--replSet", "acb-geoloca-rs", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/acb-tls/mongo.pem", "--tlsCAFile", "/run/acb-tls/ca.crt", "--tlsAllowConnectionsWithoutCertificates"]
+    volumes:
+      - mongo_replica_1_data:/data/db
+      - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/mongo.pem:/run/acb-tls/mongo.pem:ro
+      - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt:/run/acb-tls/ca.crt:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--tls", "--tlsCAFile", "/run/acb-tls/ca.crt", "--host", "acb_mongo_replica_1", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  acb_mongo_replica_2:
+    image: mongo:8.0
+    command: ["mongod", "--bind_ip_all", "--replSet", "acb-geoloca-rs", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/acb-tls/mongo.pem", "--tlsCAFile", "/run/acb-tls/ca.crt", "--tlsAllowConnectionsWithoutCertificates"]
+    volumes:
+      - mongo_replica_2_data:/data/db
+      - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/mongo.pem:/run/acb-tls/mongo.pem:ro
+      - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt:/run/acb-tls/ca.crt:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--tls", "--tlsCAFile", "/run/acb-tls/ca.crt", "--host", "acb_mongo_replica_2", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  acb_mongo_replica_set_init:
+    image: mongo:8.0
+    entrypoint: ["mongosh"]
+    command: ["--quiet", "--tls", "--tlsCAFile", "/run/acb-tls/ca.crt", "--host", "acb_mongo_db", "--file", "/scripts/init-mongo-replica-set.js"]
+    restart: "no"
+    volumes:
+      - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt:/run/acb-tls/ca.crt:ro
+      - ./swarm/init-mongo-replica-set.js:/scripts/init-mongo-replica-set.js:ro
+    depends_on:
+      acb_mongo_db:
+        condition: service_healthy
+      acb_mongo_replica_1:
+        condition: service_healthy
+      acb_mongo_replica_2:
+        condition: service_healthy
+
   acb_path_lo:
     build:
       context: ./acb_path_lo
       dockerfile: Dockerfile
     environment:
-      MONGO_URI: mongodb://acb_mongo_db:27017/?tls=true&tlsCAFile=/run/acb-tls/ca.crt
+      MONGO_URI: mongodb://acb_mongo_db:27017,acb_mongo_replica_1:27017,acb_mongo_replica_2:27017/?replicaSet=acb-geoloca-rs&tls=true&tlsCAFile=/run/acb-tls/ca.crt&w=majority&retryWrites=true
+      MONGO_READ_URI: mongodb://acb_mongo_db:27017,acb_mongo_replica_1:27017,acb_mongo_replica_2:27017/?replicaSet=acb-geoloca-rs&tls=true&tlsCAFile=/run/acb-tls/ca.crt&readPreference=secondary&readPreferenceTags=role:${MONGO_READ_MEMBER:-read1}&w=majority
       MONGO_DATABASE: geolocaacb
       # Local test values; agree the real radius/accuracy with operations.
       ACB_FIRST_PE_RADIUS_M: ${ACB_FIRST_PE_RADIUS_M:-50}
@@ -55,8 +97,8 @@ services:
         target: /run/acb-tls/ca.crt
         read_only: true
     depends_on:
-      acb_mongo_db:
-        condition: service_healthy
+      acb_mongo_replica_set_init:
+        condition: service_completed_successfully
     healthcheck:
       test:
         [
@@ -76,19 +118,85 @@ services:
           - geoloca-api
 
   acb_gps_lo:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_lo
+    build:
+      context: ./acb_gps_lo
+    volumes:
+      - ./acb_gps_lo/config/tracking-policies.yaml:/etc/acb-gps/tracking-policies.yaml:ro
     environment:
       GPS_GATEWAY_BASE_URL: https://api-gateway:5062
       GPS_GATEWAY_ROUTES_PATH: ${GPS_GATEWAY_ROUTES_PATH:-/api/v1/routes/{route_id}}
     networks:
+      gps-net:
+        aliases: [gps-backends]
+      acb-net: {}
+
+  acb_gps_lo_replicas:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_lo_replicas
+    build:
+      context: ./acb_gps_lo
+    volumes:
+      - ./acb_gps_lo/config/tracking-policies.yaml:/etc/acb-gps/tracking-policies.yaml:ro
+    environment:
+      GPS_GATEWAY_BASE_URL: https://api-gateway:5062
+      GPS_GATEWAY_ROUTES_PATH: ${GPS_GATEWAY_ROUTES_PATH:-/api/v1/routes/{route_id}}
+    networks:
+      gps-net:
+        aliases: [gps-backends]
+      acb-net: {}
+
+  acb_gps_lb:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_lb
+    configs:
+      - source: gps_lb_config
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    networks:
       gps-net: {}
       acb-net:
-        aliases:
-          - geoloca-gps
+        aliases: [geoloca-gps]
+
+  acb_gps_redis:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_redis
+    volumes:
+      - gps-redis-data:/data
+      - ./acb_gps_lo/redis/replica-entrypoint.sh:/usr/local/bin/redis-replica-entrypoint.sh:ro
+
+  acb_gps_redis_replica_1:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_redis_replica_1
+    volumes:
+      - ./acb_gps_lo/redis/replica-entrypoint.sh:/usr/local/bin/redis-replica-entrypoint.sh:ro
+
+  acb_gps_redis_replica_2:
+    extends:
+      file: ./acb_gps_lo/compose.yaml
+      service: acb_gps_redis_replica_2
+    volumes:
+      - ./acb_gps_lo/redis/replica-entrypoint.sh:/usr/local/bin/redis-replica-entrypoint.sh:ro
 
 volumes:
   mongo_data:
+  mongo_replica_1_data:
+  mongo_replica_2_data:
+  gps-redis-data:
+  gps-redis-replica-1-data:
+  gps-redis-replica-2-data:
+
+configs:
+  gps_lb_config:
+    file: ./acb_gps_lo/loadbalancer/gps.cfg
 
 networks:
+  gps-net: {}
   acb-net:
     external: true
     name: acb-net

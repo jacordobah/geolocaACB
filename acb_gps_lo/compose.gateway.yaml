@@ -1,10 +1,21 @@
 # Optional integration overlay. The Gateway team supplies the external network.
 # This file never creates or modifies the Gateway service or its network.
+version: "3.9"
+
 services:
   acb_gps_lo:
     networks:
-      - gps-net
-      - gateway-net
+      gps-net: {}
+      gateway-net: {}
+  acb_gps_lo_replicas:
+    networks:
+      gps-net: {}
+      gateway-net: {}
+  acb_gps_lb:
+    networks:
+      gps-net: {}
+      gateway-net:
+        aliases: [geoloca-gps]
 
 networks:
   gateway-net:

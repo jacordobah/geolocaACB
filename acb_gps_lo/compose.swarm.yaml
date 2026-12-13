@@ -1,0 +1,216 @@
+version: "3.9"
+
+x-acb-gps: &acb-gps
+  image: ${ACB_GPS_IMAGE:-acb-gps-lo:dev}
+  environment:
+    GPS_HTTP_PORT: ${GPS_HTTP_PORT:-8080}
+    GPS_TLS_CERT_FILE: /run/acb-tls/gps.crt
+    GPS_TLS_KEY_FILE: /run/acb-tls/gps.key
+    GPS_REDIS_TLS_CA_FILE: ""
+    SSL_CERT_FILE: /run/acb-tls/ca.crt
+    GPS_REDIS_ADDR: ${GPS_REDIS_ADDR:-acb_gps_redis:6379}
+    GPS_REDIS_READ_ADDR: ${GPS_REDIS_READ_ADDR:-acb_gps_redis_replica_1:6379}
+    GPS_REDIS_DIAL_TIMEOUT: ${GPS_REDIS_DIAL_TIMEOUT:-2s}
+    GPS_REDIS_PING_TIMEOUT: ${GPS_REDIS_PING_TIMEOUT:-1s}
+    GPS_SHUTDOWN_TIMEOUT: ${GPS_SHUTDOWN_TIMEOUT:-20s}
+    GPS_GATEWAY_BASE_URL: ${GPS_GATEWAY_BASE_URL:-}
+    GPS_GATEWAY_ROUTES_PATH: ${GPS_GATEWAY_ROUTES_PATH:-}
+    GPS_GATEWAY_ROUTES_TOKEN: ${GPS_GATEWAY_ROUTES_TOKEN:-}
+    GPS_GATEWAY_EVENTS_PATH: ${GPS_GATEWAY_EVENTS_PATH:-}
+    GPS_PATHS_BASE_URL: ${GPS_PATHS_BASE_URL:-}
+    GPS_OPERATIONS_EVENT_URL: ${GPS_OPERATIONS_EVENT_URL:-}
+    GPS_PATHS_HTTP_TIMEOUT: ${GPS_PATHS_HTTP_TIMEOUT:-3s}
+    GPS_PATHS_MAX_RESPONSE_BYTES: ${GPS_PATHS_MAX_RESPONSE_BYTES:-2097152}
+    GPS_POSITION_RETENTION: ${GPS_POSITION_RETENTION:-24h}
+    GPS_POSITION_SAFETY_MARGIN: ${GPS_POSITION_SAFETY_MARGIN:-5m}
+    GPS_MAX_OBSERVATION_AGE: ${GPS_MAX_OBSERVATION_AGE:-15m}
+    GPS_FUTURE_SKEW: ${GPS_FUTURE_SKEW:-30s}
+    GPS_MAX_OBSERVATION_BYTES: ${GPS_MAX_OBSERVATION_BYTES:-4096}
+    GPS_REQUEST_TIMEOUT: ${GPS_REQUEST_TIMEOUT:-5s}
+    GPS_CONTROL_API_ENABLED: ${GPS_CONTROL_API_ENABLED:-false}
+    GPS_READ_API_ENABLED: ${GPS_READ_API_ENABLED:-false}
+    GPS_GATEWAY_INTERNAL_TOKEN: ${GPS_GATEWAY_INTERNAL_TOKEN:-}
+    GPS_CONTROL_CREDENTIAL_KEY: ${GPS_CONTROL_CREDENTIAL_KEY:-}
+    GPS_CONTROL_ISSUANCE_WINDOW: ${GPS_CONTROL_ISSUANCE_WINDOW:-10m}
+    GPS_CONTROL_REQUEST_TIMEOUT: ${GPS_CONTROL_REQUEST_TIMEOUT:-5s}
+    GPS_POLICIES_FILE: ${GPS_POLICIES_FILE:-}
+    GPS_READ_MAX_PAGE_LIMIT: ${GPS_READ_MAX_PAGE_LIMIT:-100}
+    GPS_READ_MAX_RESPONSE_BYTES: ${GPS_READ_MAX_RESPONSE_BYTES:-1048576}
+    GPS_READ_REQUEST_TIMEOUT: ${GPS_READ_REQUEST_TIMEOUT:-5s}
+    GPS_RECOVERY_POLL: ${GPS_RECOVERY_POLL:-2s}
+    GPS_OPERATIONS_DELIVERY_ENABLED: ${GPS_OPERATIONS_DELIVERY_ENABLED:-false}
+    GPS_OPERATIONS_TOKEN: ${GPS_OPERATIONS_TOKEN:-}
+    GPS_OPERATIONS_HTTP_TIMEOUT: ${GPS_OPERATIONS_HTTP_TIMEOUT:-3s}
+    GPS_OPERATIONS_MAX_RESPONSE_BYTES: ${GPS_OPERATIONS_MAX_RESPONSE_BYTES:-4096}
+    GPS_OUTBOX_WORKERS: ${GPS_OUTBOX_WORKERS:-2}
+    GPS_OUTBOX_POLL: ${GPS_OUTBOX_POLL:-1s}
+    GPS_OUTBOX_LEASE: ${GPS_OUTBOX_LEASE:-10s}
+    GPS_OUTBOX_RETRY_MIN: ${GPS_OUTBOX_RETRY_MIN:-5s}
+    GPS_OUTBOX_RETRY_MAX: ${GPS_OUTBOX_RETRY_MAX:-30m}
+    GPS_OUTBOX_MAX_PER_HOUR: ${GPS_OUTBOX_MAX_PER_HOUR:-60}
+    GPS_OUTBOX_DELIVERED_RETENTION: ${GPS_OUTBOX_DELIVERED_RETENTION:-168h}
+  volumes:
+    - ./config/tracking-policies.yaml:/etc/acb-gps/tracking-policies.yaml:ro
+    - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gps.crt:/run/acb-tls/gps.crt:ro
+    - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gps.key:/run/acb-tls/gps.key:ro
+    - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt:/run/acb-tls/ca.crt:ro
+  healthcheck:
+    test: ["CMD", "/acb-gps", "healthcheck"]
+    interval: 10s
+    timeout: 4s
+    retries: 3
+    start_period: 10s
+  restart: unless-stopped
+  stop_grace_period: 30s
+  networks:
+    gps-net:
+      aliases: [gps-backends]
+
+services:
+  acb_gps_lo:
+    <<: *acb-gps
+    deploy:
+      replicas: 1
+      endpoint_mode: dnsrr
+
+  acb_gps_lo_replicas:
+    <<: *acb-gps
+    deploy:
+      replicas: ${ACB_GPS_REPLICAS:-1}
+      endpoint_mode: dnsrr
+
+  acb_gps_lb:
+    image: haproxy:3.2-alpine
+    environment:
+      GPS_HTTP_PORT: ${GPS_HTTP_PORT:-8080}
+    command:
+      - sh
+      - -ec
+      - case "$${GPS_HTTP_PORT}" in ""|*[!0-9]*) echo "GPS_HTTP_PORT must be numeric" >&2; exit 1;; esac; if [ "$${GPS_HTTP_PORT}" -lt 1 ] || [ "$${GPS_HTTP_PORT}" -gt 65535 ]; then echo "GPS_HTTP_PORT must be between 1 and 65535" >&2; exit 1; fi; sed "s/__GPS_HTTP_PORT__/$${GPS_HTTP_PORT}/g" /usr/local/etc/haproxy/haproxy.cfg > /tmp/haproxy.cfg; exec haproxy -W -db -f /tmp/haproxy.cfg
+    ports:
+      - target: ${GPS_HTTP_PORT:-8080}
+        published: ${GPS_HOST_PORT:-8079}
+        protocol: tcp
+        mode: ingress
+    configs:
+      - source: gps_lb_config
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    restart: unless-stopped
+    volumes:
+      - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt:/run/acb-tls/ca.crt:ro
+    networks:
+      gps-net: {}
+    deploy:
+      replicas: 1
+      endpoint_mode: vip
+      restart_policy:
+        condition: any
+
+  acb_gps_redis:
+    image: redis:8.2.9-bookworm@sha256:66b7f4c2f3c6ef1b298bbd7b13c806bc6f71e61f1136a4f58710daf2cb053b21
+    entrypoint: ["sh", "/usr/local/bin/redis-replica-entrypoint.sh"]
+    environment:
+      GPS_REDIS_ROLE: ${GPS_REDIS_PRIMARY_ROLE:-primary}
+      GPS_REDIS_PRIMARY_ADDR: ${GPS_REDIS_PRIMARY_ADDR:-acb_gps_redis:6379}
+      REDIS_AOF_FSYNC: ${REDIS_AOF_FSYNC:-always}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-512mb}
+    configs:
+      - source: gps_redis_replica_entrypoint
+        target: /usr/local/bin/redis-replica-entrypoint.sh
+        mode: 0555
+    volumes:
+      - gps-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.gps-redis-primary==true
+      restart_policy:
+        condition: any
+    networks:
+      gps-net:
+        aliases: [acb_gps_redis]
+
+  acb_gps_redis_replica_1:
+    image: redis:8.2.9-bookworm@sha256:66b7f4c2f3c6ef1b298bbd7b13c806bc6f71e61f1136a4f58710daf2cb053b21
+    entrypoint: ["sh", "/usr/local/bin/redis-replica-entrypoint.sh"]
+    environment:
+      GPS_REDIS_ROLE: ${GPS_REDIS_REPLICA_1_ROLE:-replica}
+      GPS_REDIS_PRIMARY_ADDR: ${GPS_REDIS_PRIMARY_ADDR:-acb_gps_redis:6379}
+      REDIS_AOF_FSYNC: ${REDIS_AOF_FSYNC:-always}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-512mb}
+    configs:
+      - source: gps_redis_replica_entrypoint
+        target: /usr/local/bin/redis-replica-entrypoint.sh
+        mode: 0555
+    volumes:
+      - gps-redis-replica-1-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.gps-redis-replica-1==true
+      restart_policy:
+        condition: any
+    networks:
+      gps-net:
+        aliases: [acb_gps_redis_replica_1]
+
+  acb_gps_redis_replica_2:
+    image: redis:8.2.9-bookworm@sha256:66b7f4c2f3c6ef1b298bbd7b13c806bc6f71e61f1136a4f58710daf2cb053b21
+    entrypoint: ["sh", "/usr/local/bin/redis-replica-entrypoint.sh"]
+    environment:
+      GPS_REDIS_ROLE: ${GPS_REDIS_REPLICA_2_ROLE:-replica}
+      GPS_REDIS_PRIMARY_ADDR: ${GPS_REDIS_PRIMARY_ADDR:-acb_gps_redis:6379}
+      REDIS_AOF_FSYNC: ${REDIS_AOF_FSYNC:-always}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-512mb}
+    configs:
+      - source: gps_redis_replica_entrypoint
+        target: /usr/local/bin/redis-replica-entrypoint.sh
+        mode: 0555
+    volumes:
+      - gps-redis-replica-2-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.gps-redis-replica-2==true
+      restart_policy:
+        condition: any
+    networks:
+      gps-net:
+        aliases: [acb_gps_redis_replica_2]
+
+volumes:
+  gps-redis-data:
+    driver: local
+  gps-redis-replica-1-data:
+    driver: local
+  gps-redis-replica-2-data:
+    driver: local
+
+configs:
+  gps_lb_config:
+    file: ./loadbalancer/gps.cfg
+  gps_redis_replica_entrypoint:
+    file: ./redis/replica-entrypoint.sh
+
+networks:
+  gps-net:
+    driver: overlay
+    attachable: true
