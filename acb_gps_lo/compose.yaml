@@ -7,6 +7,7 @@ x-acb-gps: &acb-gps
     GPS_HTTP_PORT: ${GPS_HTTP_PORT:-8080}
     GPS_TLS_CERT_FILE: /run/acb-tls/gps.crt
     GPS_TLS_KEY_FILE: /run/acb-tls/gps.key
+    SSL_CERT_FILE: /run/acb-tls/ca.crt
     GPS_REDIS_TLS_CA_FILE: ""
     GPS_REDIS_ADDR: acb_gps_redis:6379
     GPS_REDIS_SENTINEL_ADDRS: ""
@@ -51,6 +52,7 @@ x-acb-gps: &acb-gps
     GPS_OUTBOX_DELIVERED_RETENTION: ${GPS_OUTBOX_DELIVERED_RETENTION:-168h}
   volumes:
     - ./config/tracking-policies.yaml:/etc/acb-gps/tracking-policies.yaml:ro
+    - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt:/run/acb-tls/ca.crt:ro
     - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gps.crt:/run/acb-tls/gps.crt:ro
     - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gps.key:/run/acb-tls/gps.key:ro
   depends_on:
@@ -90,6 +92,8 @@ services:
     configs:
       - source: gps_lb_config
         target: /usr/local/etc/haproxy/haproxy.cfg
+    volumes:
+      - ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt:/run/acb-tls/ca.crt:ro
     restart: unless-stopped
     networks:
       gps-net: {}

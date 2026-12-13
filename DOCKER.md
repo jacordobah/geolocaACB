@@ -21,6 +21,9 @@ tambien se conecta a la red externa `acb-net`; el balanceador publica el alias
 `geoloca-gps` para que el API Gateway alcance el grupo sin acceder directamente
 a una instancia.
 
+El Compose local monta `ACB_TLS_DIR/ca.crt` en GPS para validar su endpoint
+HTTPS de readiness y las llamadas salientes HTTPS al API Gateway.
+
 Esta ejecucion de `docker compose up` es para desarrollo local: `acb_mongo_db`
 es una sola instancia y `mongo_data` es un volumen local. No proporciona HA ni
 debe interpretarse como el despliegue de replica set documentado abajo.
